@@ -2,6 +2,9 @@
 """
 Daily CVE tracker:  Outlook folder  ->  CVEs in the report e-mails  ->  Qualys VM  ->  Excel history.
 
+Outlook-only version: talks directly to the classic Outlook desktop app on Windows through pywin32 (COM).
+No Microsoft Graph, no Azure app registration, no sign-in codes.
+
 Each run:
   1. Reads the mails in your Outlook folder (under Inbox) whose subject matches, received in the last LOOKBACK_DAYS.
   2. Skips mails already recorded in the Excel file (so re-running never duplicates anything).
@@ -13,20 +16,20 @@ Each run:
         CVE_Details    one row per CVE per report: status, affected-asset count, QIDs, scores, sample assets.
 
 Needs qualys_cve_assets.py in the SAME folder (it holds the tested Qualys code).
-Run:  python qualys_daily_cve_tracker.py        (schedule it once a day - see the notes in the reply)
-Needs: pip install requests pandas openpyxl pywin32   (pywin32 only for MAIL_BACKEND = "outlook")
+Run:  python qualys_daily_cve_tracker.py        (schedule it once a day with Windows Task Scheduler)
+Needs: pip install requests pandas openpyxl pywin32
+Requires: CLASSIC Outlook for Windows (not "new Outlook"), running as the same Windows user as Python
+          (neither of them "as administrator").
 """
 from __future__ import annotations
 
 import getpass
 import hashlib
 import html
-import json
 import os
 import re
 import sys
-import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from datetime import time as dtime
 from pathlib import Path
 
@@ -47,21 +50,13 @@ CERT_PATH  = ""     # ""/True = default CAs | "C:\\certs\\corp-root.pem" = also 
 APPEND_TO_DEFAULT_CAS = True  # True: CERT_PATH is added to the default CAs. False: trust ONLY that file.
 INCLUDE_POTENTIAL = True      # True: "Potential" detections count as present. False: Confirmed only.
 
-# --- Mail source
-MAIL_BACKEND    = "outlook"   # "outlook" = classic Outlook desktop app on Windows (pywin32)
-                              # "graph"   = Microsoft Graph (new Outlook / Outlook on the web; needs an Azure app registration)
+# --- Outlook (classic desktop app, via pywin32)
 OUTLOOK_MAILBOX = ""          # Blank = your default mailbox. Otherwise part of the mailbox name, e.g. "secops@corp.com"
 MAIL_FOLDER     = ""          # Folder INSIDE Inbox, e.g. "Recorded Future"  or  nested "Threat Intel/Recorded Future"
 SUBJECT_FILTER  = ""          # Text the subject must match, e.g. "Recorded Future Premium"
 SUBJECT_MATCH   = "contains"  # "contains" (case-insensitive) | "exact" | "regex"
 LOOKBACK_DAYS   = 7           # Only look at mails received in the last N days (already-recorded mails are skipped).
                               # Use a bigger number on the first run to back-fill history.
-
-# --- Microsoft Graph only (MAIL_BACKEND = "graph")
-GRAPH_TENANT_ID   = ""        # Directory (tenant) ID of your Azure app registration
-GRAPH_CLIENT_ID   = ""        # Application (client) ID. App must be a public client with delegated Mail.Read
-GRAPH_USER        = "me"      # "me" or a mailbox address you have Mail.Read.Shared access to
-GRAPH_TOKEN_CACHE = "~/.qualys_cve_graph_token.json"  # keeps you signed in between runs. Blank = sign in every run
 
 # --- Output
 REPORT_FILE = "Qualys_Daily_CVE_Report.xlsx"   # relative paths are relative to THIS script's folder
@@ -159,7 +154,7 @@ def lookback_cutoff(days: int) -> datetime:
     return datetime.combine(date.today() - timedelta(days=days), dtime.min)
 
 
-# ─────────────────────────── mail source 1: classic Outlook (COM) ───────────────────────────
+# ─────────────────────────── mail source: classic Outlook (COM / pywin32) ───────────────────────────
 OL_FOLDER_INBOX = 6
 OL_MAIL_CLASS = 43
 
@@ -196,8 +191,8 @@ def fetch_mail_outlook(cfg: dict, log) -> list[dict]:
     try:
         import win32com.client  # type: ignore
     except ImportError as exc:
-        raise MailError("pywin32 is not installed (pip install pywin32). The 'outlook' option also needs classic "
-                        "Outlook for Windows - if you use new Outlook, set MAIL_BACKEND = \"graph\".") from exc
+        raise MailError("pywin32 is not installed. Run:  pip install pywin32   "
+                        "(this also needs classic Outlook for Windows, not 'new Outlook').") from exc
     try:
         ns = win32com.client.Dispatch("Outlook.Application").GetNamespace("MAPI")
         folder = _com_walk(_com_inbox(ns, cfg["mailbox"]), folder_parts(cfg["folder"]))
@@ -239,141 +234,6 @@ def fetch_mail_outlook(cfg: dict, log) -> list[dict]:
         log(f"  (skipped {errors} item(s) Outlook could not read)")
     log(f"  {scanned} mail(s) in range scanned, {len(out)} matched the subject")
     return out
-
-
-# ─────────────────────────── mail source 2: Microsoft Graph ───────────────────────────
-GRAPH_BASE = "https://graph.microsoft.com/v1.0"
-GRAPH_SCOPE = "https://graph.microsoft.com/Mail.Read offline_access"
-AUTH_URL = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/{ep}"
-
-
-def _http(method: str, url: str, verify, retries: int = 4, **kw) -> requests.Response:
-    resp = None
-    for attempt in range(retries + 1):
-        resp = requests.request(method, url, verify=verify, timeout=60, **kw)
-        if resp.status_code in (429, 502, 503, 504) and attempt < retries:
-            wait = resp.headers.get("Retry-After", "")
-            time.sleep(int(wait) if wait.isdigit() else 5 * (attempt + 1))
-            continue
-        break
-    return resp
-
-
-def _save_token(cache_path: Path | None, tenant: str, client_id: str, tok: dict, old_refresh: str = "") -> str:
-    data = {"tenant": tenant, "client_id": client_id, "access_token": tok["access_token"],
-            "refresh_token": tok.get("refresh_token") or old_refresh,
-            "expires_at": time.time() + int(tok.get("expires_in", 3600))}
-    if cache_path:
-        try:
-            cache_path.write_text(json.dumps(data), encoding="utf-8")
-            os.chmod(cache_path, 0o600)
-        except OSError:
-            pass
-    return data["access_token"]
-
-
-def graph_token(cfg: dict, log, verify) -> str:
-    tenant, client_id = cfg["graph_tenant"], cfg["graph_client"]
-    cache_path = Path(cfg["graph_cache"]).expanduser() if cfg["graph_cache"] else None
-    cache: dict = {}
-    if cache_path and cache_path.exists():
-        try:
-            cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            cache = {}
-        if cache.get("tenant") != tenant or cache.get("client_id") != client_id:
-            cache = {}
-    if cache.get("access_token") and cache.get("expires_at", 0) > time.time() + 120:
-        return cache["access_token"]
-    if cache.get("refresh_token"):
-        r = _http("POST", AUTH_URL.format(tenant=tenant, ep="token"), verify, data={
-            "grant_type": "refresh_token", "client_id": client_id,
-            "refresh_token": cache["refresh_token"], "scope": GRAPH_SCOPE})
-        if r.status_code == 200:
-            return _save_token(cache_path, tenant, client_id, r.json(), cache["refresh_token"])
-        log("  (saved Microsoft sign-in expired - starting a new sign-in)")
-
-    r = _http("POST", AUTH_URL.format(tenant=tenant, ep="devicecode"), verify,
-              data={"client_id": client_id, "scope": GRAPH_SCOPE})
-    if r.status_code != 200:
-        raise MailError(f"Microsoft sign-in could not start (HTTP {r.status_code}): {r.text[:200]}")
-    dev = r.json()
-    log("  " + (dev.get("message") or f"Open {dev.get('verification_uri')} and enter the code {dev.get('user_code')}"))
-    deadline = time.time() + int(dev.get("expires_in", 900))
-    interval = int(dev.get("interval", 5))
-    while time.time() < deadline:
-        time.sleep(interval)
-        r = _http("POST", AUTH_URL.format(tenant=tenant, ep="token"), verify, data={
-            "grant_type": "urn:ietf:params:oauth:grant-type:device_code", "client_id": client_id,
-            "device_code": dev["device_code"]})
-        try:
-            body = r.json()
-        except ValueError:
-            body = {}
-        if r.status_code == 200:
-            return _save_token(cache_path, tenant, client_id, body)
-        err = body.get("error", "")
-        if err == "authorization_pending":
-            continue
-        if err == "slow_down":
-            interval += 5
-            continue
-        raise MailError(f"Microsoft sign-in failed: {err} {str(body.get('error_description', ''))[:200]}")
-    raise MailError("Microsoft sign-in timed out - run again and complete the code entry in time.")
-
-
-def _graph_pages(url: str, headers: dict, verify, params: dict | None = None):
-    while url:
-        r = _http("GET", url, verify, headers=headers, params=params)
-        if r.status_code != 200:
-            raise MailError(f"Microsoft Graph returned HTTP {r.status_code}: {r.text[:300]}")
-        data = r.json()
-        yield from data.get("value", [])
-        url, params = data.get("@odata.nextLink"), None
-
-
-def fetch_mail_graph(cfg: dict, log) -> list[dict]:
-    if not cfg["graph_tenant"] or not cfg["graph_client"]:
-        raise MailError("GRAPH_TENANT_ID and GRAPH_CLIENT_ID are required for MAIL_BACKEND = \"graph\".")
-    verify = qc.resolve_verify(cfg)
-    token = graph_token(cfg, log, verify)
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    user = "me" if cfg["graph_user"].lower() == "me" else f"users/{cfg['graph_user']}"
-
-    folder_id, folder_name = "inbox", "Inbox"
-    for part in folder_parts(cfg["folder"]):
-        kids = list(_graph_pages(f"{GRAPH_BASE}/{user}/mailFolders/{folder_id}/childFolders", headers, verify,
-                                 {"$top": "100", "$select": "id,displayName"}))
-        hit = next((k for k in kids if (k.get("displayName") or "").strip().lower() == part.lower()), None)
-        if hit is None:
-            raise MailError(f"Folder '{part}' not found under '{folder_name}'. Sub-folders there: "
-                            f"{', '.join(k.get('displayName', '?') for k in kids) or 'none'}")
-        folder_id, folder_name = hit["id"], hit["displayName"]
-
-    cutoff = lookback_cutoff(cfg["lookback_days"])
-    cutoff_utc = cutoff.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    log(f"  Graph folder '{folder_name}' opened; reading mails received since {cutoff:%Y-%m-%d}")
-    params = {"$select": "subject,receivedDateTime,body", "$filter": f"receivedDateTime ge {cutoff_utc}",
-              "$orderby": "receivedDateTime desc", "$top": "50"}
-    out, scanned = [], 0
-    for msg in _graph_pages(f"{GRAPH_BASE}/{user}/mailFolders/{folder_id}/messages", headers, verify, params):
-        scanned += 1
-        subject = msg.get("subject") or ""
-        if not subject_matches(subject, cfg["subject"], cfg["subject_match"]):
-            continue
-        stamp = (msg.get("receivedDateTime") or "").replace("Z", "+00:00")
-        received = datetime.fromisoformat(stamp).astimezone().replace(tzinfo=None)  # UTC -> local wall-clock
-        content = (msg.get("body") or {}).get("content") or ""
-        out.append({"received": received, "subject": subject.strip(),
-                    "cves": extract_cves_from_mail(_TAGS.sub("", content), content), "key": mail_key(received, subject)})
-    log(f"  {scanned} mail(s) in range scanned, {len(out)} matched the subject")
-    return out
-
-
-def fetch_mail(cfg: dict, log) -> list[dict]:
-    if cfg["backend"] == "graph":
-        return fetch_mail_graph(cfg, log)
-    return fetch_mail_outlook(cfg, log)
 
 
 # ─────────────────────────── Qualys evaluation (one pass for all new CVEs) ───────────────────────────
@@ -580,8 +440,8 @@ def run(cfg: dict, log=print) -> int:
     ensure_writable(report)
     done = load_processed_keys(report)
 
-    log(f"\n[1/4] Reading Outlook ({cfg['backend']}): folder '{cfg['folder']}', subject {cfg['subject_match']} '{cfg['subject']}'")
-    mails = fetch_mail(cfg, log)
+    log(f"\n[1/4] Reading Outlook: folder '{cfg['folder']}', subject {cfg['subject_match']} '{cfg['subject']}'")
+    mails = fetch_mail_outlook(cfg, log)
     new = sorted((m for m in mails if m["key"] not in done), key=lambda m: m["received"])
     log(f"  {len(mails)} matching mail(s), {len(mails) - len(new)} already recorded, {len(new)} new")
     if not new:
@@ -628,16 +488,11 @@ def build_cfg() -> dict:
         "ca_path": (CERT_PATH if isinstance(CERT_PATH, str) else "").strip().strip('"'),
         "append_ca": APPEND_TO_DEFAULT_CAS,
         "include_potential": INCLUDE_POTENTIAL,
-        "backend": (MAIL_BACKEND or "outlook").strip().lower(),
         "mailbox": (OUTLOOK_MAILBOX or "").strip(),
         "folder": (MAIL_FOLDER or "").strip(),
         "subject": (SUBJECT_FILTER or "").strip(),
         "subject_match": (SUBJECT_MATCH or "contains").strip().lower(),
         "lookback_days": int(LOOKBACK_DAYS),
-        "graph_tenant": (GRAPH_TENANT_ID or "").strip(),
-        "graph_client": (GRAPH_CLIENT_ID or "").strip(),
-        "graph_user": (GRAPH_USER or "me").strip(),
-        "graph_cache": (GRAPH_TOKEN_CACHE or "").strip(),
         "report_file": REPORT_FILE,
     }
 
@@ -662,8 +517,6 @@ def validate(cfg: dict) -> list[str]:
                        ("folder", "MAIL_FOLDER"), ("subject", "SUBJECT_FILTER")):
         if not cfg[key] or (key == "base_url" and ".xx." in cfg[key]):
             problems.append(f"{label} is not set")
-    if cfg["backend"] not in ("outlook", "graph"):
-        problems.append('MAIL_BACKEND must be "outlook" or "graph"')
     if cfg["subject_match"] not in ("contains", "exact", "regex"):
         problems.append('SUBJECT_MATCH must be "contains", "exact" or "regex"')
     if cfg["subject_match"] == "regex" and cfg["subject"]:
@@ -671,8 +524,6 @@ def validate(cfg: dict) -> list[str]:
             re.compile(cfg["subject"])
         except re.error as exc:
             problems.append(f"SUBJECT_FILTER is not a valid regex ({exc})")
-    if cfg["backend"] == "graph" and not (cfg["graph_tenant"] and cfg["graph_client"]):
-        problems.append("GRAPH_TENANT_ID and GRAPH_CLIENT_ID are required when MAIL_BACKEND = \"graph\"")
     if cfg["lookback_days"] < 1:
         problems.append("LOOKBACK_DAYS must be at least 1")
     return problems
